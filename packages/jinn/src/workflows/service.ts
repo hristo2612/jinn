@@ -329,17 +329,21 @@ export class WorkflowService {
     run = this.requiredRun(input.workflowId, input.runId);
     const error: WorkflowError = { code: "workflow-cancelled", message: input.reason || "Workflow run cancelled.", retryable: false };
     const cancelled = run.attempts.filter((item) => (item.status === "running" || item.status === "dispatching") && item.sessionId);
+    const live = run.nodeRuns.filter((item) => !["completed", "failed", "skipped", "cancelled"].includes(item.status));
     this.options.repository.mutateRun(run.id, run.revision, (tx) => {
       for (const attempt of run.attempts.filter((item) => item.status === "running" || item.status === "dispatching")) {
         tx.settleAttempt(attempt.nodeId, attempt.attempt, { status: "cancelled", ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}), error, endedAt: requestedAt });
       }
-      for (const node of run.nodeRuns.filter((item) => !["completed", "failed", "skipped", "cancelled"].includes(item.status))) {
+      for (const node of live) {
         tx.setNodeStatus(node.nodeId, "cancelled", { error, endedAt: requestedAt });
       }
       tx.setRunStatus("cancelled", { cancelRequestedAt: requestedAt, endedAt: requestedAt, error });
     });
     // This path settles its own attempts, so their run-ledger rows close here.
     for (const attempt of cancelled) settleTodoRun(this.options.todoSessions, run, attempt, { status: "cancelled", endedAt: requestedAt });
+    // A cancelled holder frees its key like any other terminal node, and no turn end will
+    // follow to say so.
+    for (const node of live) this.runner.releaseMutex(run, node.nodeId);
     run = this.requiredRun(input.workflowId, input.runId); this.runChanged(run); return run;
   }
 

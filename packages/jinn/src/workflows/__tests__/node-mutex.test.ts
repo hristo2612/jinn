@@ -189,6 +189,75 @@ describe("nodes sharing a mutex key", () => {
     expect(executor.commands[1]!.owner.runId).toBe(waiter);
   });
 
+  /** The holder's node can also go terminal without a turn ever ending: the employee
+   *  calls the submit tool, or an operator cancels the run. Both settle the node from
+   *  outside the turn-end path, and the later turn end finds the attempt no longer
+   *  running and returns early — so if these do not free the key, nothing does, and the
+   *  waiters are parked on no timer and no child (node-mutex.ts:50-53). */
+  function sessionOf(command: WorkflowAttemptCommand): string {
+    return `session:${command.owner.runId}:${command.owner.nodeId}:${command.owner.attempt}`;
+  }
+
+  it("wakes the waiter when the holder submits its output through the tool", async () => {
+    const { waiter } = await twoRuns();
+
+    await service.submitAttemptOutput({ sessionId: sessionOf(executor.commands[0]!), fields: {} });
+    await woken();
+
+    expect(executor.commands).toHaveLength(2);
+    expect(executor.commands[1]!.owner.runId).toBe(waiter);
+    expect(workNode("guarded-flow", waiter).status).toBe("running");
+  });
+
+  it("wakes the waiter when the holder submits a failure through the tool", async () => {
+    const { waiter } = await twoRuns();
+
+    await service.submitAttemptOutput({
+      sessionId: sessionOf(executor.commands[0]!), outcome: "failure", summary: "No.",
+    });
+    await woken();
+
+    expect(executor.commands).toHaveLength(2);
+    expect(executor.commands[1]!.owner.runId).toBe(waiter);
+  });
+
+  it("hands the key to exactly one of two waiters, then to the other", async () => {
+    guardedWorkflow("guarded-flow", KEY);
+    await service.startManual({ workflowId: "guarded-flow", input: {} });
+    const first = await service.startManual({ workflowId: "guarded-flow", input: {} });
+    const second = await service.startManual({ workflowId: "guarded-flow", input: {} });
+    expect(executor.commands).toHaveLength(1);
+
+    await service.submitAttemptOutput({ sessionId: sessionOf(executor.commands[0]!), fields: {} });
+    await woken();
+
+    // Both waiters are woken at once; whichever dispatched is the holder the other now sees.
+    expect(executor.commands).toHaveLength(2);
+    const next = executor.commands[1]!.owner.runId;
+    const still = next === first.id ? second.id : first.id;
+    expect([first.id, second.id]).toContain(next);
+    expect(workNode("guarded-flow", still).status).toBe("pending");
+    expect(workNode("guarded-flow", still).resolvedConfig).toMatchObject({
+      mutexKey: KEY, mutexHeldBy: `${next}:work`,
+    });
+
+    await service.submitAttemptOutput({ sessionId: sessionOf(executor.commands[1]!), fields: {} });
+    await woken();
+
+    expect(executor.commands).toHaveLength(3);
+    expect(executor.commands[2]!.owner.runId).toBe(still);
+  });
+
+  it("wakes the waiter when the holder's run is cancelled", async () => {
+    const { holder, waiter } = await twoRuns();
+
+    await service.cancelRun({ workflowId: "guarded-flow", runId: holder, reason: "Operator cancelled." });
+    await woken();
+
+    expect(executor.commands).toHaveLength(2);
+    expect(executor.commands[1]!.owner.runId).toBe(waiter);
+  });
+
   it("keeps no lock a rebuilt service could inherit", async () => {
     guardedWorkflow("guarded-flow", KEY);
     const holder = await service.startManual({ workflowId: "guarded-flow", input: {} });
