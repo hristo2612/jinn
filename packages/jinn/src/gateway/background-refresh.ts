@@ -12,6 +12,7 @@ import { logger } from "../shared/logger.js";
 import { collectEngineLimits } from "../shared/engine-limits.js";
 import { readEngineHealth } from "../shared/engine-health.js";
 import {
+  claudeCatalogIsEmpty,
   refreshAntigravityModels,
   refreshClaudeModels,
   refreshCodexModels,
@@ -19,6 +20,7 @@ import {
   refreshHermesModels,
   refreshPiModels,
 } from "../shared/models.js";
+import { notifyOperatorChannel } from "../sessions/callbacks.js";
 
 /**
  * How often to re-run dynamic engine model discovery while the gateway is up.
@@ -44,7 +46,40 @@ export interface BackgroundRefreshes {
   stop: () => void;
 }
 
+/**
+ * Tell the operator when Claude discovery starts, or stops, coming back empty.
+ *
+ * A gateway with no usable Claude token keeps running and fails every Claude
+ * session, and twice now that has been found only by reading `gateway.log` by
+ * hand. The connector this sends through is the one path out of the process that
+ * needs no engine to work, so it is the only one that can report the engine being
+ * gone — a detector that runs as a Claude session cannot.
+ *
+ * Reports the transition, not the state: refreshes fire every six hours and an
+ * expired token sat for 24 days, which would be 96 identical messages. The
+ * initial reading is `null` rather than `false` so a gateway that boots with a
+ * dead token announces it instead of treating broken as the baseline it started
+ * from — and so a first healthy reading announces nothing.
+ */
+function claudeCatalogAnnouncer(): () => void {
+  let wasEmpty: boolean | null = null;
+  return () => {
+    const empty = claudeCatalogIsEmpty();
+    if (empty === wasEmpty) return;
+    const first = wasEmpty === null;
+    wasEmpty = empty;
+    if (empty) {
+      notifyOperatorChannel("❌ Claude model discovery returned 0 models — no usable OAuth token. "
+        + "Every Claude session will fail until `claude login` is run on the gateway host.");
+    } else if (!first) {
+      notifyOperatorChannel("✅ Claude model discovery is answering again.");
+    }
+  };
+}
+
 export function startBackgroundRefreshes(getConfig: () => JinnConfig, emit: GatewayEmit): BackgroundRefreshes {
+  const announceClaudeCatalog = claudeCatalogAnnouncer();
+
   // Fire-and-forget: the registry serves known/synthesized fallbacks until the
   // snapshots land, then the web UI invalidates its cache via engines:updated.
   const refreshModels = (): void => {
@@ -57,7 +92,7 @@ export function startBackgroundRefreshes(getConfig: () => JinnConfig, emit: Gate
       refreshGrokModels(config),
       refreshHermesModels(config),
     ])
-      .finally(() => emit("engines:updated", {}));
+      .finally(() => { announceClaudeCatalog(); emit("engines:updated", {}); });
   };
 
   // collectEngineLimits already writes a fully-spent quota window through to the
