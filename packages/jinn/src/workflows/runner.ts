@@ -791,7 +791,7 @@ export class WorkflowRunner {
     settleTodoRun(this.options.todoSessions, run, attempt, { status, endedAt, error, handoff });
     // A retry keeps the node live, and with it its mutex key: the node is still working the same
     // critical section, so handing the key on mid-backoff puts two of them in there when it ends.
-    if (!retry) wakeMutexWaiters(this.options.repository, run, attempt.nodeId, (id, item) => this.advance(id, item));
+    if (!retry) this.releaseMutex(run, attempt.nodeId);
     this.changed(run);
     return routed;
   }
@@ -903,8 +903,17 @@ export class WorkflowRunner {
       throw error;
     }
     settleTodoRun(this.options.todoSessions, run, attempt, { status: "completed", endedAt: this.now(), output });
+    // The node went terminal here, not at a turn end: `complete` later finds this attempt
+    // no longer running and returns early, so this is the only place its waiters can be
+    // woken. `advance` below only re-drives this run, never the ones parked on the key.
+    this.releaseMutex(run, attempt.nodeId);
     this.changed(run);
     return this.advance(run.workflowId, run.id);
+  }
+
+  /** Wake every run standing off the key this node carried, now that the node is terminal. */
+  releaseMutex(run: WorkflowRunDetail, nodeId: string): void {
+    wakeMutexWaiters(this.options.repository, run, nodeId, (id, item) => this.advance(id, item));
   }
 
   async extend(input: { sessionId: string; reason?: string }): Promise<void> {
@@ -1007,7 +1016,7 @@ export class WorkflowRunner {
     });
     if (cancellation) settleTodoRun(this.options.todoSessions, run, attempt, { status: "cancelled", endedAt, error: cancellation });
     else if (output) settleTodoRun(this.options.todoSessions, run, attempt, { status: "completed", endedAt, output });
-    wakeMutexWaiters(this.options.repository, run, attempt.nodeId, (id, item) => this.advance(id, item));
+    this.releaseMutex(run, attempt.nodeId);
     this.changed(run);
     if (output && !cancellation) await this.advance(run.workflowId, run.id);
     return true;
