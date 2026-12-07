@@ -158,10 +158,13 @@ export async function refreshClaudeModels(config: JinnConfig): Promise<void> {
     });
     // Zero models means no usable OAuth token (or an empty catalog), and the
     // registry then silently falls back to the hardcoded "<Name> (Latest)"
-    // labels. Warn so that degradation is diagnosable instead of looking like a
-    // real catalog — this failure went unnoticed precisely because it was INFO.
+    // labels. This has now gone unnoticed twice on a log level alone: first at
+    // INFO, then for 24 days at WARN, while the gateway stayed up and every
+    // Claude session failed. A log line is not a signal, so the level is only
+    // half of it — `claudeCatalogIsEmpty()` below is what lets the gateway
+    // announce the state to a human (gateway/background-refresh.ts).
     if (discoveredClaudeModels.models.length === 0) {
-      logger.warn(
+      logger.error(
         "Claude model discovery returned 0 models — no usable OAuth token; " +
           "falling back to the offline alias catalog. Run `claude login` to restore real model names.",
       );
@@ -174,6 +177,17 @@ export async function refreshClaudeModels(config: JinnConfig): Promise<void> {
   } finally {
     invalidateModelRegistry();
   }
+}
+
+/**
+ * Whether the last Claude discovery ran and came back with nothing — the state in
+ * which the registry serves offline alias labels and no Claude session can start.
+ *
+ * `false` while discovery has not run, threw, or the engine is unconfigured: those
+ * leave the snapshot `null`, and only an answered-with-zero is this condition.
+ */
+export function claudeCatalogIsEmpty(): boolean {
+  return discoveredClaudeModels !== null && discoveredClaudeModels.models.length === 0;
 }
 
 export function setDiscoveredClaudeModelsForTest(models: ClaudeModelDiscovery | null): void {
